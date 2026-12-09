@@ -1,11 +1,11 @@
 package moe.starmoe.box.save
 
 /**
- * Turns candidate files into account saves, the same way whatever the files came from (Shizuku, a granted game
- * directory, a picked folder or files). Every candidate is tried: names are content hashes that change between
- * versions, so encrypted saves are recognized by decrypted JSON with a valid `_player`. Versioned Box JSON
- * exports are also accepted for the selected server, using their original save time. When an account turns up
- * more than once (both international packages, old copies), the newest file wins; ties keep the first seen.
+ * Turns candidate files into account saves, the same way whatever the files came from (root, a picked folder or
+ * files). Every candidate is tried: names are content hashes that change between versions, so encrypted saves
+ * are recognized by decrypted JSON with a valid `_player`. Versioned Box JSON exports are also accepted for the
+ * selected server, using their original save time. When an account turns up more than once (both international
+ * packages, old copies), the newest file wins; ties keep the first seen.
  */
 class SaveCollector(private val server: GameServer?) {
     private val newest = LinkedHashMap<String, Entry>()

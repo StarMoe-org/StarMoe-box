@@ -13,7 +13,13 @@ enum class GameServer(val id: String, val label: String, val regions: String, va
     companion object {
         fun byId(id: String): GameServer? = entries.firstOrNull { it.id == id }
 
-        /** Where a package keeps its files; only the shell user (adb / Shizuku) can read it on Android 11+. */
+        /**
+         * Where 1.3.1 and newer keep their files: the app-private directory, which no other app (not even with
+         * all-files access, and not the shell user adb / non-root Shizuku runs as) can enter. Only root can.
+         */
+        fun internalFilesDir(packageName: String) = "/data/user/0/$packageName/files"
+
+        /** Where versions before 1.3.1 kept their files; still scanned so older game versions keep working. */
         fun filesDir(packageName: String) = "/sdcard/Android/data/$packageName/files"
     }
 }

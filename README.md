@@ -4,7 +4,8 @@ Android app that reads the **BanG Dream! Our Notes** save off the phone, decrypt
 player data (`_player`), **unchanged**, to the StarMoe backend (starmoe-api, "Game saves") under the user's
 StarMoe Passport account.
 
-Kotlin, Jetpack Compose, Material 3 (dynamic color on Android 12+), Logto Android SDK v3, Shizuku.
+Kotlin, Jetpack Compose, Material 3 (dynamic color on Android 12+), Logto Android SDK v3, root (native `su`, or
+Shizuku as a root fallback).
 
 | Build | Packages | Upload as |
 | --- | --- | --- |
@@ -19,10 +20,17 @@ turns up in both, the newer file wins.
 1. **Sign in** with StarMoe Passport (Logto at `passport.star.moe`) in a Custom Tab when uploading. Reading and
    exporting local player data do not require login. The app asks for an access
    token for the API resource `https://passport.bdon.moe` with `saves:read saves:write`.
-2. **Read.** Since Android 11, `Android/data/<package>/` is readable only by the shell user (what adb runs as).
-   Shizuku lends that identity over wireless debugging, so no PC and no root are needed. The app lists
-   `files/` of each installed build, enters hex-named directories (the account directories; names are content
-   hashes), and reads their small files with `cat` through Shizuku.
+2. **Read (root required).** Since Our Notes 1.3.1 the game keeps its saves in the app-private
+   `/data/user/0/<package>/files/<hex hash>/` directory. Android gives no other app access to that path — not
+   even the shell user (uid 2000) that adb and non-root Shizuku run as — so Box needs root: it runs commands
+   through native `su` (KernelSU / Magisk / APatch, or a rooted virtual machine) and falls back to a Shizuku
+   server that itself runs as root when the phone has no `su`. It verifies `id -u` is 0 before scanning (a
+   non-root Shizuku gets a clear "需要 root" result instead of an empty scan). `su` is run with `-M` (the
+   global mount namespace), because a plain `su` inherits the app's per-app namespace where other apps'
+   `/data/user/0` entries are hidden; when `-M` is not supported the plain path is tried first and
+   `/proc/1/root/data/user/0/<package>/files` (init's global view) second. Box lists `files/` of each
+   installed build, enters hex-named account directories (names are content hashes), and reads their small
+   files. The old `Android/data/<package>/files/` directory is still scanned for game versions before 1.3.1.
 3. **Decrypt** each candidate: `magic[32] ‖ iv[32] ‖ Rijndael-256-CBC(key, iv, PKCS#7(json))` — Rijndael with a
    **256-bit block**, not AES (`crypto/Rijndael.kt`, checked against BouncyCastle in tests). The file that
    decrypts to JSON with a top-level `_player` holding a valid `_profileId` (the in-game player ID) is the save.
@@ -33,14 +41,13 @@ turns up in both, the newer file wins.
 
 ### Other ways to read
 
-| | Android 8–12 | Android 13+ |
-| --- | --- | --- |
-| **Shizuku** (above) | yes | yes |
-| **Grant the game directory** once in the system folder picker, opened right on `Android/data/<package>` (`SafSaveSource`); later reads are one tap | yes¹ | no: Android 13 refuses any pick under `Android/data` |
-| **Pick a folder or files**: the account folder (`files/<hex hash>/`) copied out with the phone's file manager or a PC, single save files, or the PC tool's `账号包.zip` | yes | yes |
+Reading the game's own directory on 1.3.1+ requires root. Without root, the only option is a folder or file
+copied out of the phone beforehand.
 
-¹ Android 11–12 refuse `Android/data` as a picker root but accept a pick that starts inside a package
-directory. Some vendor builds may differ; a pick that is not a game directory is read once like any folder.
+| | Any Android |
+| --- | --- |
+| **Root** (native `su`, or Shizuku as a root fallback) | yes |
+| **Pick a folder or files**: the account folder (`files/<hex hash>/`) copied out with root or a PC, single save files, a Box JSON export, or the PC tool's `账号包.zip` | yes |
 
 A picked folder or file does not say which build it came from, so the user names it first. Every source feeds
 the same `SaveCollector`: each small file is tried, the ones that decrypt to a valid `_player` are saves, and

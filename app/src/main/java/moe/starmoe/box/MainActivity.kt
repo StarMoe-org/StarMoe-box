@@ -16,10 +16,10 @@ class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
-        if (requestCode == ShizukuShell.REQUEST_CODE) vm.refreshShizuku()
+        if (requestCode == ShizukuShell.REQUEST_CODE) vm.refreshRoot()
     }
-    private val binderReceived = Shizuku.OnBinderReceivedListener { vm.refreshShizuku() }
-    private val binderDead = Shizuku.OnBinderDeadListener { vm.refreshShizuku() }
+    private val binderReceived = Shizuku.OnBinderReceivedListener { vm.refreshRoot() }
+    private val binderDead = Shizuku.OnBinderDeadListener { vm.refreshRoot() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -34,7 +34,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.refreshShizuku()
+        vm.refreshRoot()
     }
 
     override fun onDestroy() {

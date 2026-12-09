@@ -26,11 +26,12 @@ import moe.starmoe.box.net.SavesApi
 import moe.starmoe.box.net.StoredSave
 import moe.starmoe.box.save.FoundSave
 import moe.starmoe.box.save.GameServer
+import moe.starmoe.box.save.RootSaveSource
 import moe.starmoe.box.save.SafSaveSource
 import moe.starmoe.box.save.SaveCollector
 import moe.starmoe.box.save.SaveExport
 import moe.starmoe.box.save.ScanResult
-import moe.starmoe.box.save.ShizukuSaveSource
+import moe.starmoe.box.root.RootShell
 import moe.starmoe.box.shizuku.ShizukuShell
 
 /** Per-save upload state, keyed by [FoundSave.key]. */
@@ -45,17 +46,15 @@ sealed interface ServerScan {
     data object NotScanned : ServerScan
     data object Scanning : ServerScan
     data object NotInstalled : ServerScan
-    /** Reading through granted directories, and this build's directory has no grant. */
-    data object NotGranted : ServerScan
-    data object NoSave : ServerScan
+    /** Root is not available, so the app-private save directory cannot be read. */
+    data object NeedsRoot : ServerScan
+    /** The game is installed but no save could be read; [detail] says why. */
+    data class NoSave(val detail: String? = null) : ServerScan
     /** Saves decrypted, but no account id could be read from them: the game changed its save format. */
     data object Unreadable : ServerScan
     class Failed(val message: String) : ServerScan
     class Found(val saves: List<FoundSave>) : ServerScan
 }
-
-/** A game directory the user granted through the folder picker (Android 12 and older). */
-data class GameGrant(val server: GameServer, val packageName: String, val tree: Uri)
 
 data class UiState(
     val passportConfigured: Boolean = true,
@@ -66,7 +65,11 @@ data class UiState(
     val user: PassportUser? = null,
     val signingIn: Boolean = false,
     val shizuku: ShizukuShell.Status = ShizukuShell.Status.NOT_RUNNING,
-    val grants: List<GameGrant> = emptyList(),
+    /** Native su first, Shizuku-as-root as fallback. */
+    val root: RootShell.Status = RootShell.Status.UNKNOWN,
+    /** Why the last root request failed, shown next to [root] when it is DENIED. */
+    val rootError: String? = null,
+    val requestingRoot: Boolean = false,
     val scans: Map<GameServer, ServerScan> = GameServer.entries.associateWith { ServerScan.NotScanned },
     val importing: Boolean = false,
     val progress: String? = null,
@@ -79,7 +82,6 @@ data class UiState(
 ) {
     val scanning get() = scans.values.any { it is ServerScan.Scanning }
     val busy get() = scanning || importing
-    val canScan get() = shizuku == ShizukuShell.Status.READY || grants.isNotEmpty()
     val found get() = scans.values.filterIsInstance<ServerScan.Found>().flatMap { it.saves }.let { scanned ->
         scanned + picked.filterNot { p -> scanned.any { it.key == p.key } }
     }
@@ -158,14 +160,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     init {
-        refreshShizuku()
-        refreshGrants()
+        refreshRoot()
         viewModelScope.launch { loadUser() }
         checkUpdate(false)
     }
 
-    fun refreshShizuku() {
+    /** Refreshes the root state without prompting: native su is detected, Shizuku-as-root is probed. */
+    fun refreshRoot() {
         _state.update { it.copy(shizuku = ShizukuShell.status()) }
+        viewModelScope.launch {
+            val status = withContext(Dispatchers.IO) { RootShell.status() }
+            val error = if (status == RootShell.Status.DENIED) RootShell.lastError() else null
+            _state.update { it.copy(root = status, rootError = error) }
+        }
+    }
+
+    /** Asks the root manager for permission (shows the su prompt) and updates the card. */
+    fun requestRoot() {
+        if (_state.value.requestingRoot) return
+        viewModelScope.launch {
+            _state.update { it.copy(requestingRoot = true) }
+            val granted = withContext(Dispatchers.IO) { RootShell.request() }
+            val status = withContext(Dispatchers.IO) { RootShell.status() }
+            val error = RootShell.lastError()
+            _state.update { it.copy(root = status, rootError = error, requestingRoot = false) }
+            if (!granted) {
+                _state.update {
+                    it.copy(message = "没有获得 root 权限：${error ?: "请在 root 管理器里允许本应用。"}")
+                }
+            }
+        }
     }
 
     fun requestShizuku() = ShizukuShell.requestPermission()
@@ -223,105 +247,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Re-reads which game directories this app holds a grant for. */
-    fun refreshGrants() {
-        val app = getApplication<Application>()
-        val granted = SafSaveSource.grantedTrees(app).mapNotNull { uri -> SafSaveSource.serverOfTree(uri)?.let { (server, pkg) -> GameGrant(server, pkg, uri) } }
-        _state.update { it.copy(grants = granted) }
-    }
-
-    /** True when there is a way to read the game's own directory: Shizuku, or a granted directory. */
-    private fun canScan(s: UiState) = s.canScan
-
-    /** Reads both builds' saves: through Shizuku when it is ready, else from the granted game directories. */
+    /** Reads both builds' saves as root: 1.3.1+ keeps them in app-private storage. */
     fun scan() {
         if (_state.value.scanning) return
-        refreshShizuku()
-        refreshGrants()
-        val start = _state.value
-        if (!canScan(start)) {
-            _state.update { it.copy(message = "需要先启动 Shizuku，或授权游戏目录。") }
-            return
-        }
-        val useShizuku = start.shizuku == ShizukuShell.Status.READY
+        refreshRoot()
         viewModelScope.launch {
             _state.update { s -> s.copy(scans = GameServer.entries.associateWith { ServerScan.Scanning }, uploads = emptyMap()) }
             for (server in GameServer.entries) {
                 val result = withContext(Dispatchers.IO) {
                     try {
-                        if (useShizuku) scanShizuku(server) else scanGrants(server, start.grants)
+                        scanRoot(server)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         ServerScan.Failed(e.message ?: e.javaClass.simpleName)
                     }
                 }
                 _state.update { it.copy(scans = it.scans + (server to result)) }
             }
-            _state.update { it.copy(progress = null) }
+            val status = withContext(Dispatchers.IO) { RootShell.status() }
+            val error = if (status == RootShell.Status.DENIED) RootShell.lastError() else null
+            _state.update { it.copy(progress = null, root = status, rootError = error) }
         }
     }
 
     private fun progress(text: String) = _state.update { it.copy(progress = text) }
 
-    private fun scanShizuku(server: GameServer): ServerScan =
-        when (val r = ShizukuSaveSource.scan(server, ::progress)) {
+    private fun scanRoot(server: GameServer): ServerScan =
+        when (val r = RootSaveSource.scan(server, ::progress)) {
             ScanResult.NotInstalled -> ServerScan.NotInstalled
-            ScanResult.NoSave -> ServerScan.NoSave
+            is ScanResult.NoSave -> ServerScan.NoSave(r.detail)
+            ScanResult.NeedsRoot -> ServerScan.NeedsRoot
             ScanResult.Unreadable -> ServerScan.Unreadable
             is ScanResult.Found -> ServerScan.Found(r.saves)
         }
 
-    private fun scanGrants(server: GameServer, grants: List<GameGrant>): ServerScan {
-        val mine = grants.filter { it.server == server }
-        if (mine.isEmpty()) return ServerScan.NotGranted
-        val resolver = getApplication<Application>().contentResolver
-        val collector = SaveCollector(server)
-        var readable = false
-        for (grant in mine) {
-            try {
-                SafSaveSource.walkTree(resolver, grant.tree, collector, { progress("${server.label}：$it") })
-                readable = true
-            } catch (_: SecurityException) {
-                // The grant was revoked (app reinstalled, storage reset); it is dropped on the next refresh.
-            } catch (_: IllegalArgumentException) {
-            }
-        }
-        return when {
-            !readable -> ServerScan.Failed("目录授权已失效，请重新授权")
-            collector.isEmpty && collector.unreadable > 0 -> ServerScan.Unreadable
-            collector.isEmpty -> ServerScan.NoSave
-            else -> ServerScan.Found(collector.saves())
-        }
-    }
-
-    /**
-     * Result of the folder picker opened on a game directory. A tree that is not the game's directory (the user
-     * navigated elsewhere) is not kept as a grant, but is still read once like any picked folder.
-     */
-    fun onGameDirPicked(tree: Uri, expected: GameServer) {
-        val app = getApplication<Application>()
-        val match = SafSaveSource.serverOfTree(tree)
-        if (match == null) {
-            _state.update { it.copy(message = "选择的不是游戏目录，已按普通文件夹读取一次。") }
-            importTree(tree, expected)
-            return
-        }
-        runCatching { SafSaveSource.persist(app, tree) }
-            .onFailure { _state.update { it.copy(message = "系统没有保留这个授权：${it.message}") } }
-        refreshGrants()
-        scan()
-    }
-
-    fun revokeGrant(grant: GameGrant) {
-        SafSaveSource.release(getApplication(), grant.tree)
-        refreshGrants()
-    }
-
-    /** Reads a folder the user picked (e.g. the account folder copied out of Android/data). */
+    /** Reads a folder the user picked (e.g. the account folder copied out of the game's private storage). */
     fun importTree(tree: Uri, server: GameServer) = importWith(server, "这个文件夹里没有所选服务器的存档或 Box 备份。") { resolver, collector ->
         SafSaveSource.walkTree(resolver, tree, collector, ::progress)
     }
 
-    /** Reads files the user picked: save files, or the PC tool's zip. */
+    /** Reads files the user picked: save files, the PC tool's zip, or a Box JSON export. */
     fun importFiles(uris: List<Uri>, server: GameServer) = importWith(server, "选择的文件里没有所选服务器的存档或 Box 备份。") { resolver, collector ->
         SafSaveSource.readDocuments(resolver, uris, collector, ::progress)
     }

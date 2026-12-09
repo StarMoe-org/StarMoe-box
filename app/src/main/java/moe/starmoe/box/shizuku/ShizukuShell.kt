@@ -10,9 +10,9 @@ import java.io.InputStream
 import kotlin.concurrent.thread
 
 /**
- * Runs commands as the shell user through Shizuku. Since Android 11 `Android/data` is closed to apps (even with
- * all-files access); only the shell user (uid 2000, what adb runs as) can read it. Shizuku lends that identity
- * to apps over wireless debugging, so no computer and no root are needed.
+ * Runs commands through Shizuku. Our Notes 1.3.1 moved its saves into the app-private `/data/user/0/<package>/`
+ * directory, which Android opens to root only: the shell identity Shizuku gets from wireless debugging
+ * (uid 2000) is not enough. Shizuku must have been started with root, and [isRoot] verifies that before a scan.
  */
 object ShizukuShell {
     const val REQUEST_CODE = 7301
@@ -36,6 +36,15 @@ object ShizukuShell {
             runCatching { Shizuku.requestPermission(REQUEST_CODE) }
         }
     }
+
+    /**
+     * Whether the Shizuku server runs as root (uid 0). Shizuku started over wireless debugging runs as the shell
+     * user and cannot read app-private directories; started with root it can.
+     */
+    fun isRoot(): Boolean = runCatching {
+        val id = run("id", "-u")
+        id.ok && id.text.trim() == "0"
+    }.getOrDefault(false)
 
     class Result(val exitCode: Int, val stdout: ByteArray, val stderr: String) {
         val ok get() = exitCode == 0

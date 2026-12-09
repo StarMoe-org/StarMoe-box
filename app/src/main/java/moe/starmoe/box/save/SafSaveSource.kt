@@ -1,67 +1,17 @@
 package moe.starmoe.box.save
 
 import android.content.ContentResolver
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 
 /**
- * Reads saves through the Storage Access Framework, with no special permission:
- *
- * - **Granted game directory** (Android 8–12): the picker is opened right on `Android/data/<package>`, and the
- *   user confirms "use this folder". The grant is kept, so later reads are one tap. Android 11 and 12 refuse
- *   `Android/data` as a picker root but still accept a pick that starts inside a package directory; Android 13
- *   closed that too, so there it is not offered.
- * - **Any folder or files the user picks** (every version): e.g. the account directory copied out with the
- *   phone's own file manager or a PC. The walk enters the folder and its subfolders (skipping the game's asset
- *   caches) and offers every small file.
+ * Reads saves through the Storage Access Framework, with no special permission. Used for folders and files the
+ * user picks themselves: e.g. the account directory copied out of the game's app-private storage (with root), a
+ * PC tool's zip, or a JSON backup exported by Box. The walk enters the folder and its subfolders (skipping the
+ * game's asset caches) and offers every small file.
  */
 object SafSaveSource {
-    private const val EXTERNAL_STORAGE = "com.android.externalstorage.documents"
-
-    /** Android 13 blocks picking anything under `Android/data`; before it the direct pick works. */
-    val canGrantGameDir: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-
-    /** `primary:Android/data/<package>` on the device's shared storage. */
-    private fun gameDocId(packageName: String) = "primary:Android/data/$packageName"
-
-    /** Where to open the folder picker so a single tap grants the game's directory. */
-    fun gameDirInitialUri(packageName: String): Uri =
-        DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE, gameDocId(packageName))
-
-    /** Whether a picked tree is the game directory of [packageName] (or inside it). */
-    fun isGameTree(tree: Uri, packageName: String): Boolean {
-        if (tree.authority != EXTERNAL_STORAGE) return false
-        val id = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return false
-        val want = gameDocId(packageName)
-        return id == want || id.startsWith("$want/")
-    }
-
-    /** Which build a picked tree belongs to, from its path; null when it is not a game directory. */
-    fun serverOfTree(tree: Uri): Pair<GameServer, String>? {
-        for (server in GameServer.entries) for (pkg in server.packageNames) {
-            if (isGameTree(tree, pkg)) return server to pkg
-        }
-        return null
-    }
-
-    fun persist(context: Context, tree: Uri) {
-        context.contentResolver.takePersistableUriPermission(
-            tree, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-        )
-    }
-
-    fun release(context: Context, tree: Uri) {
-        runCatching { context.contentResolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-    }
-
-    /** Granted trees that still hold a read permission. */
-    fun grantedTrees(context: Context): List<Uri> =
-        context.contentResolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }
-
     /**
      * Walks a picked tree and offers every small file. Directories named like the game's asset caches are
      * skipped; inside a game directory only hex-named account directories are entered.

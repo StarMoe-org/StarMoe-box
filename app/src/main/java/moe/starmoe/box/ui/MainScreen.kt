@@ -70,9 +70,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.starmoe.box.BuildConfig
 import moe.starmoe.box.net.StoredSave
+import moe.starmoe.box.root.RootShell
 import moe.starmoe.box.save.FoundSave
 import moe.starmoe.box.save.GameServer
-import moe.starmoe.box.save.SafSaveSource
 import moe.starmoe.box.save.SaveExport
 import moe.starmoe.box.shizuku.ShizukuShell
 import java.text.DateFormat
@@ -94,25 +94,6 @@ fun MainScreen(vm: MainViewModel) {
             snackbar.showSnackbar(it)
             vm.dismissMessage()
         }
-    }
-
-    // Folder picker opened on a game directory (Android 12 and older): the grant is kept.
-    var grantServer by remember { mutableStateOf<GameServer?>(null) }
-    val grantPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree: Uri? ->
-        val server = grantServer
-        if (tree != null && server != null) vm.onGameDirPicked(tree, server)
-    }
-    var askGrant by remember { mutableStateOf(false) }
-    if (askGrant) {
-        GrantDialog(
-            installed = { pkg -> isInstalled(activity, pkg) },
-            onPick = { server, pkg ->
-                askGrant = false
-                grantServer = server
-                grantPicker.launch(SafSaveSource.gameDirInitialUri(pkg))
-            },
-            onDismiss = { askGrant = false },
-        )
     }
 
     // Any folder or files: the user names the build first, since a copied file does not say which it is.
@@ -182,12 +163,16 @@ fun MainScreen(vm: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { AccountCard(state, onSignIn = { vm.signIn(activity) }) }
-            // Newest Android first suggests Shizuku; up to Android 12 a granted game directory is simpler.
-            val grantFirst = SafSaveSource.canGrantGameDir && state.shizuku != ShizukuShell.Status.READY
-            if (grantFirst) item { GameDirCard(state.grants, onGrant = { askGrant = true }, onRevoke = vm::revokeGrant) }
-            item { ShizukuCard(state.shizuku, onRequest = vm::requestShizuku, onRefresh = vm::refreshShizuku) }
-            if (!grantFirst && SafSaveSource.canGrantGameDir) {
-                item { GameDirCard(state.grants, onGrant = { askGrant = true }, onRevoke = vm::revokeGrant) }
+            item {
+                RootCard(
+                    root = state.root,
+                    rootError = state.rootError,
+                    shizuku = state.shizuku,
+                    requesting = state.requestingRoot,
+                    onRequestRoot = vm::requestRoot,
+                    onRequestShizuku = vm::requestShizuku,
+                    onRefresh = vm::refreshRoot,
+                )
             }
             item {
                 ScanCard(
@@ -285,47 +270,80 @@ private fun AccountCard(state: UiState, onSignIn: () -> Unit) {
 }
 
 @Composable
-private fun ShizukuCard(status: ShizukuShell.Status, onRequest: () -> Unit, onRefresh: () -> Unit) {
+private fun RootCard(
+    root: RootShell.Status,
+    rootError: String?,
+    shizuku: ShizukuShell.Status,
+    requesting: Boolean,
+    onRequestRoot: () -> Unit,
+    onRequestShizuku: () -> Unit,
+    onRefresh: () -> Unit,
+) {
     val context = LocalContext.current
-    val ready = status == ShizukuShell.Status.READY
+    val granted = root == RootShell.Status.GRANTED
+    val openShizuku = {
+        val launch = context.packageManager.getLaunchIntentForPackage(ShizukuShell.MANAGER_PACKAGE)
+        val intent = launch ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+        context.startActivity(intent)
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = if (ready) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.secondaryContainer,
+            containerColor = if (granted) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.secondaryContainer,
         ),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    if (ready) Icons.Outlined.CheckCircle else Icons.Outlined.Security,
+                    if (granted) Icons.Outlined.CheckCircle else Icons.Outlined.Security,
                     contentDescription = null,
-                    tint = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSecondaryContainer,
+                    tint = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSecondaryContainer,
                 )
                 Spacer(Modifier.width(12.dp))
-                Text("Shizuku", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("Root 权限", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 IconButton(onClick = onRefresh) { Icon(Icons.Outlined.Refresh, contentDescription = "刷新状态") }
             }
             Text(
-                when (status) {
-                    ShizukuShell.Status.READY -> "已授权，可以读取游戏存档。"
-                    ShizukuShell.Status.NEEDS_PERMISSION -> "Shizuku 正在运行，但还没有授权给本应用。"
-                    ShizukuShell.Status.UNSUPPORTED -> "Shizuku 版本过旧，请更新到 v11 以上。"
-                    ShizukuShell.Status.NOT_RUNNING -> if (SafSaveSource.canGrantGameDir) {
-                        "也可以用 Shizuku 读取：安装后在其中选择「通过无线调试启动」，全程在手机上完成，不需要电脑和 root。"
-                    } else {
-                        "Android 13 起，只有 adb 身份能读游戏存档目录。请安装 Shizuku，在其中选择「通过无线调试启动」，全程在手机上完成，不需要电脑和 root。不想装的话，可以用下面的「选择文件夹」。"
+                when (root) {
+                    RootShell.Status.GRANTED ->
+                        "已获得 root 权限，可以读取游戏存档。"
+                    RootShell.Status.PENDING ->
+                        "已检测到 su，读取存档时会向 root 管理器申请权限。"
+                    RootShell.Status.DENIED -> buildString {
+                        append("root 授权被拒绝。")
+                        rootError?.let { append("（$it）") }
+                        append("请在 Magisk / KernelSU 的超级用户列表里允许本应用，并确认「超级用户访问权限」包含应用；然后点「申请 root 权限」重试。")
+                    }
+                    RootShell.Status.UNKNOWN ->
+                        "正在检测 root 环境…"
+                    RootShell.Status.UNAVAILABLE -> when (shizuku) {
+                        ShizukuShell.Status.READY ->
+                            "Shizuku 以普通 shell 身份运行，读不了应用私有目录；也没有找到可用的 su。" +
+                                "请先 root 设备，或在 Shizuku 里改用「以 root 启动」。"
+                        ShizukuShell.Status.NEEDS_PERMISSION ->
+                            "没有找到可用的 su；Shizuku 正在运行但还没有授权给本应用。"
+                        ShizukuShell.Status.UNSUPPORTED ->
+                            "没有找到可用的 su；Shizuku 版本过旧。请先 root 设备（KernelSU / Magisk），" +
+                                "或在带 root 的虚拟机里运行本应用。"
+                        ShizukuShell.Status.NOT_RUNNING ->
+                            "没有找到 su，也没有运行中的 Shizuku。请先 root 设备（KernelSU / Magisk）；" +
+                                "如果已经 root，请确认本应用不在 Magisk 的 DenyList 里（DenyList 会隐藏 su），" +
+                                "或在带 root 的虚拟机里运行本应用。"
                     }
                 },
                 style = MaterialTheme.typography.bodyMedium,
             )
-            when (status) {
-                ShizukuShell.Status.NEEDS_PERMISSION -> FilledTonalButton(onClick = onRequest) { Text("授权") }
-                ShizukuShell.Status.NOT_RUNNING, ShizukuShell.Status.UNSUPPORTED -> FilledTonalButton(onClick = {
-                    val launch = context.packageManager.getLaunchIntentForPackage(ShizukuShell.MANAGER_PACKAGE)
-                    val intent = launch ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
-                    context.startActivity(intent)
-                }) { Text("打开 Shizuku") }
-                ShizukuShell.Status.READY -> Unit
+            when {
+                root == RootShell.Status.PENDING || root == RootShell.Status.DENIED ->
+                    FilledTonalButton(onClick = onRequestRoot, enabled = !requesting) {
+                        Text(if (requesting) "正在申请…" else "申请 root 权限")
+                    }
+                root == RootShell.Status.UNAVAILABLE && shizuku == ShizukuShell.Status.NEEDS_PERMISSION ->
+                    FilledTonalButton(onClick = onRequestShizuku) { Text("授权 Shizuku") }
+                root == RootShell.Status.UNAVAILABLE && shizuku == ShizukuShell.Status.READY ->
+                    FilledTonalButton(onClick = openShizuku) { Text("打开 Shizuku 并以 root 启动") }
+                root == RootShell.Status.UNAVAILABLE ->
+                    FilledTonalButton(onClick = openShizuku) { Text("打开 Shizuku（兜底）") }
             }
         }
     }
@@ -345,21 +363,22 @@ private fun ScanCard(state: UiState, onScan: () -> Unit, onPickFolder: () -> Uni
                     }
                 }
             }
-            Button(onClick = onScan, enabled = !state.busy && state.canScan, modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = onScan, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Outlined.Search, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    when {
-                        state.shizuku == ShizukuShell.Status.READY -> "通过 Shizuku 扫描本机"
-                        state.grants.isNotEmpty() -> "读取已授权的游戏目录"
-                        else -> "扫描本机（需要 Shizuku 或目录授权）"
+                    when (state.root) {
+                        RootShell.Status.GRANTED -> "通过 root 扫描本机"
+                        RootShell.Status.PENDING, RootShell.Status.DENIED -> "扫描本机（会申请 root）"
+                        else -> "扫描本机（需要 root）"
                     },
                 )
             }
             HorizontalDivider()
             Text(
-                "或者从文件管理器里找：把游戏目录 Android/data/<包名>/files/ 下那个一长串字母数字命名的文件夹" +
-                    "（就是账号数据）复制到「下载」等普通位置，再在这里选择它。也支持电脑取包工具生成的 zip。",
+                "1.3.1 起，存档在应用私有目录 /data/user/0/<包名>/files/ 下那个一长串字母数字命名的文件夹里，" +
+                    "只有 root 能直接读取。也可以从那里把它复制到「下载」等普通位置，再在这里选择；" +
+                    "支持 Box 导出的 JSON 和电脑取包工具生成的 zip。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -379,86 +398,8 @@ private fun ScanCard(state: UiState, onScan: () -> Unit, onPickFolder: () -> Uni
     }
 }
 
-/** Android 12 and older: grant the game's directory once through the folder picker. */
-@Composable
-private fun GameDirCard(grants: List<GameGrant>, onGrant: () -> Unit, onRevoke: (GameGrant) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (grants.isEmpty()) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-        ),
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (grants.isEmpty()) Icons.Outlined.FolderOpen else Icons.Outlined.CheckCircle,
-                    contentDescription = null,
-                    tint = if (grants.isEmpty()) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.width(12.dp))
-                Text("授权游戏目录", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            }
-            Text(
-                if (grants.isEmpty()) {
-                    "这台手机的系统版本允许直接授权游戏目录，不用装 Shizuku。点下面的按钮，在打开的页面底部点「使用此文件夹」→「允许」即可，只需一次。"
-                } else {
-                    "已授权，之后每次一键读取。"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            grants.forEach { grant ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(grant.server.label, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            grant.packageName, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    TextButton(onClick = { onRevoke(grant) }) { Text("取消授权") }
-                }
-            }
-            FilledTonalButton(onClick = onGrant) { Text(if (grants.isEmpty()) "授权游戏目录" else "再授权一个") }
-        }
-    }
-}
-
-@Composable
-private fun GrantDialog(installed: (String) -> Boolean, onPick: (GameServer, String) -> Unit, onDismiss: () -> Unit) {
-    val choices = GameServer.entries.flatMap { server -> server.packageNames.map { server to it } }
-    val present = choices.filter { (_, pkg) -> installed(pkg) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("授权哪个游戏？") },
-        text = {
-            Column {
-                Text(
-                    if (present.isEmpty()) "没有检测到已安装的 Our Notes。如果确实装了，也可以直接选择。"
-                    else "选择后会打开系统的文件夹页面，直接点底部的「使用此文件夹」。",
-                )
-                Spacer(Modifier.size(8.dp))
-                HorizontalDivider()
-                present.ifEmpty { choices }.forEach { (server, pkg) ->
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
-                        headlineContent = { Text(server.label) },
-                        supportingContent = { Text(pkg, fontFamily = FontFamily.Monospace) },
-                        trailingContent = { TextButton(onClick = { onPick(server, pkg) }) { Text("授权") } },
-                    )
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
-}
-
 private enum class PickKind { FOLDER, FILES }
 
-private fun isInstalled(context: android.content.Context, pkg: String): Boolean = runCatching {
-    context.packageManager.getPackageInfo(pkg, 0)
-    true
-}.getOrDefault(false)
 @Composable
 private fun ServerRow(server: GameServer, scan: ServerScan) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -470,8 +411,8 @@ private fun ServerRow(server: GameServer, scan: ServerScan) {
             ServerScan.NotScanned -> "未扫描" to MaterialTheme.colorScheme.onSurfaceVariant
             ServerScan.Scanning -> "扫描中…" to MaterialTheme.colorScheme.primary
             ServerScan.NotInstalled -> "未安装" to MaterialTheme.colorScheme.onSurfaceVariant
-            ServerScan.NoSave -> "没有存档，先进一次游戏" to MaterialTheme.colorScheme.onSurfaceVariant
-            ServerScan.NotGranted -> "未授权该游戏目录" to MaterialTheme.colorScheme.onSurfaceVariant
+            ServerScan.NeedsRoot -> "需要 root（未授权）" to MaterialTheme.colorScheme.error
+            is ServerScan.NoSave -> (scan.detail ?: "没有存档，先进一次游戏") to MaterialTheme.colorScheme.onSurfaceVariant
             ServerScan.Unreadable -> "找到存档但读不出账号，可能游戏更新了格式" to MaterialTheme.colorScheme.error
             is ServerScan.Failed -> "读取失败：${scan.message}" to MaterialTheme.colorScheme.error
             is ServerScan.Found -> "找到 ${scan.saves.size} 个账号" to MaterialTheme.colorScheme.primary

@@ -36,8 +36,8 @@ android {
         minSdk = 26
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
 
         // Logto v3 SDK: the redirect URI is <scheme>://<applicationId>/callback.
         manifestPlaceholders["logtoRedirectScheme"] = "moe.starmoe.box"
